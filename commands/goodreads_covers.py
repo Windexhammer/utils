@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import urllib.request
+from urllib.error import HTTPError
 import xml.etree.ElementTree as ET
 from argparse import ArgumentParser, ArgumentTypeError, Namespace
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from PIL import Image
 load_dotenv()
 
 DEFAULT_PROFILE = os.environ.get("GOODREADS_PROFILE")
+DEFAULT_RSS_KEY = os.environ.get("GOODREADS_RSS_KEY")
 DEFAULT_OUTPUT = Path("book_covers.pdf")
 DEFAULT_SHELF = "read"
 DEFAULT_MAX_WIDTH_MM = 35.0
@@ -32,6 +34,7 @@ RSS_URL = "https://www.goodreads.com/review/list_rss/{user_id}?shelf={shelf}&pag
 MAX_RSS_PAGES = 50
 USER_AGENT = "Mozilla/5.0 (compatible; utils-goodreads-covers/1.0)"
 REQUEST_TIMEOUT_SECONDS = 30
+RSS_KEY_PATTERN = re.compile(r"[?&]key=([\w-]+)")
 USER_ID_PATTERN = re.compile(r"(?:/user/show/|/review/list(?:_rss)?/)?(\d+)")
 # Goodreads cover URLs carry a size token such as "._SY475_" or "._SX98_";
 # stripping it returns the original, full resolution upload.
@@ -57,7 +60,13 @@ def build_parser() -> ArgumentParser:
         "profile",
         nargs="?",
         default=DEFAULT_PROFILE,
-        help="Goodreads profile URL or numeric user ID (or set GOODREADS_PROFILE)",
+        help="Goodreads profile URL, shelf RSS URL or numeric user ID (or set GOODREADS_PROFILE)",
+    )
+    parser.add_argument(
+        "--key",
+        default=DEFAULT_RSS_KEY,
+        help="RSS key for private shelves, from the RSS link on the My Books page "
+        "(or set GOODREADS_RSS_KEY; read from the URL if an RSS URL is given)",
     )
     parser.add_argument("--start", type=_parse_date, help="First read date to include (YYYY-MM-DD)")
     parser.add_argument("--end", type=_parse_date, help="Last read date to include (YYYY-MM-DD)")
@@ -123,6 +132,7 @@ def run(args: Namespace) -> None:
         raise SystemExit("--start must be on or before --end.")
 
     user_id = _parse_user_id(args.profile)
+    key = (match.group(1) if (match := RSS_KEY_PATTERN.search(args.profile)) else None) or args.key
     box_px = (_mm_to_px(args.max_width, args.dpi), _mm_to_px(args.max_height, args.dpi))
     page_px = (_mm_to_px(A4_WIDTH_MM, args.dpi), _mm_to_px(A4_HEIGHT_MM, args.dpi))
     margin_px = _mm_to_px(args.margin, args.dpi)
@@ -132,7 +142,7 @@ def run(args: Namespace) -> None:
         raise SystemExit("Cover size plus margins does not fit on an A4 page.")
 
     print(f"Fetching shelf '{args.shelf}' for Goodreads user {user_id}...")
-    books = _fetch_books(user_id, args.shelf)
+    books = _fetch_books(user_id, args.shelf, key)
     selected = _filter_books(books, args.start, args.end, args.use_date_added)
     print(f"Found {len(books)} books on the shelf, {len(selected)} in the date range.")
     if not selected:
@@ -200,14 +210,23 @@ def _http_get(url: str) -> bytes:
         return response.read()
 
 
-def _fetch_books(user_id: str, shelf: str) -> list[Book]:
+def _fetch_books(user_id: str, shelf: str, key: str | None) -> list[Book]:
     books: list[Book] = []
     seen_ids: set[str] = set()
 
     for page in range(1, MAX_RSS_PAGES + 1):
         url = RSS_URL.format(user_id=user_id, shelf=shelf, page=page)
+        if key:
+            url += f"&key={key}"
         try:
             root = ET.fromstring(_http_get(url))
+        except HTTPError as error:
+            if error.code == 404:
+                raise SystemExit(
+                    "Goodreads returned 404 for the shelf feed. If the shelves are private, "
+                    "pass the RSS link from the bottom of the My Books page (it includes a key)."
+                ) from error
+            raise
         except ET.ParseError as error:
             raise SystemExit(
                 "Goodreads did not return a valid feed. Check the profile is public "
